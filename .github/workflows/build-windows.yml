@@ -1,0 +1,155 @@
+name: Build Windows
+
+# Runs in the PUBLIC releases repo. It never runs on pull requests, issues or
+# pushes: only the trigger job in the code repo, or a person with write
+# access, can start it. The release environment then waits for approval.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Code tag, for example v1.0.1 or v1.0.1-test.1'
+        required: true
+        type: string
+      sha:
+        description: 'Full 40-character commit of the code repo to build'
+        required: true
+        type: string
+      show_log_tail:
+        description: 'On failure, print the last 40 log lines (may show code)'
+        required: false
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: build-windows
+  cancel-in-progress: false
+
+env:
+  FLUTTER_VERSION: '3.50.3'
+  CODE_REPO: captainsero/play-station-saas
+  QUIET_TAIL: ${{ inputs.show_log_tail }}
+
+jobs:
+  build:
+    name: Build the Ghorfa installer
+    runs-on: windows-latest
+    environment: release
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: code
+    steps:
+      - name: Check the inputs
+        working-directory: ${{ github.workspace }}
+        env:
+          TAG: ${{ inputs.tag }}
+          SHA: ${{ inputs.sha }}
+        run: |
+          if ($env:TAG -match '^v(\d+\.\d+\.\d+)(-[0-9A-Za-z.]+)?$') {
+            $version = $Matches[1]
+            $isTest = [bool]$Matches[2]
+          } else {
+            throw 'Tag must look like v1.0.1 or v1.0.1-test.1'
+          }
+          if ($env:SHA -notmatch '^[0-9a-f]{40}$') {
+            throw 'sha must be a full 40-character commit hash'
+          }
+          "APP_VERSION=$version" >> $env:GITHUB_ENV
+          "IS_TEST=$isTest" >> $env:GITHUB_ENV
+
+      - name: Get the build scripts from this repo
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          sparse-checkout: scripts
+          persist-credentials: false
+          show-progress: false
+
+      - name: Get the code with the read-only key
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: ${{ env.CODE_REPO }}
+          ref: ${{ inputs.sha }}
+          ssh-key: ${{ secrets.CODE_DEPLOY_KEY }}
+          path: code
+          persist-credentials: false
+          show-progress: false
+
+      - name: Check that the tag matches pubspec.yaml
+        run: |
+          $line = Select-String -Path pubspec.yaml -Pattern '^version:\s*(\d+\.\d+\.\d+)\+\d+\s*$' | Select-Object -First 1
+          if (-not $line) { throw 'No version line found in pubspec.yaml' }
+          $found = $line.Matches[0].Groups[1].Value
+          if ($found -ne $env:APP_VERSION) {
+            throw "Tag version $env:APP_VERSION does not match pubspec.yaml version $found"
+          }
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@f2c4f6686ca8e8d6e6d0f28410eeef506ed66aff # v2.18.0
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: 'stable'
+          cache: false
+
+      - name: Write the production environment file
+        env:
+          ENV_PROD_JSON: ${{ secrets.ENV_PROD_JSON }}
+        run: |
+          $path = Join-Path (Get-Location) 'env/prod.json'
+          [System.IO.File]::WriteAllText($path, $env:ENV_PROD_JSON, (New-Object System.Text.UTF8Encoding($false)))
+
+      - name: Check the production environment file
+        run: |
+          & "$env:GITHUB_WORKSPACE\scripts\quiet.ps1" -Name 'env check' -Run { dart tool/check_env.dart --validate env/prod.json }
+
+      - name: Install dependencies
+        run: |
+          & "$env:GITHUB_WORKSPACE\scripts\quiet.ps1" -Name 'pub get' -Run { flutter pub get }
+
+      - name: Run code generation
+        run: |
+          & "$env:GITHUB_WORKSPACE\scripts\quiet.ps1" -Name 'build_runner' -Run { dart run build_runner build --delete-conflicting-outputs }
+          & "$env:GITHUB_WORKSPACE\scripts\quiet.ps1" -Name 'intl_utils' -Run { dart run intl_utils:generate }
+
+      - name: Get Inno Setup
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          & "$env:GITHUB_WORKSPACE\scripts\quiet.ps1" -Name 'Inno Setup' -Run { dart run inno_bundle:setup_versions }
+
+      - name: Build the installer
+        run: |
+          & "$env:GITHUB_WORKSPACE\scripts\quiet.ps1" -Name 'installer' -Run { dart run inno_bundle --app-version $env:APP_VERSION '--build-args=--dart-define-from-file=env/prod.json' }
+
+      - name: Find the installer
+        run: |
+          $found = @(Get-ChildItem -Path build/windows/x64/installer -Recurse -Filter '*-Installer.exe')
+          if ($found.Count -ne 1) { throw "Expected one installer, found $($found.Count)" }
+          $hash = (Get-FileHash $found[0].FullName -Algorithm SHA256).Hash
+          "INSTALLER=$($found[0].FullName)" >> $env:GITHUB_ENV
+          "INSTALLER_SHA256=$hash" >> $env:GITHUB_ENV
+          Write-Host "Installer: $($found[0].Name)"
+          Write-Host "SHA-256: $hash"
+
+      - name: Save as a draft release
+        working-directory: ${{ github.workspace }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+          SHA: ${{ inputs.sha }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $old = gh api "repos/$env:REPO/releases?per_page=100" | ConvertFrom-Json
+          foreach ($r in $old | Where-Object { $_.draft -and $_.tag_name -eq $env:TAG }) {
+            gh api -X DELETE "repos/$env:REPO/releases/$($r.id)" | Out-Null
+          }
+          $notes = "Built from code commit $($env:SHA.Substring(0, 7)).`nSHA-256: $env:INSTALLER_SHA256"
+          $releaseArgs = @('release', 'create', $env:TAG, $env:INSTALLER, '--repo', $env:REPO,
+            '--draft', '--title', "Ghorfa $env:APP_VERSION", '--notes', $notes)
+          if ($env:IS_TEST -eq 'True') { $releaseArgs += '--prerelease' }
+          gh @releaseArgs
