@@ -28,7 +28,7 @@ concurrency:
 
 env:
   FLUTTER_VERSION: '3.50.3'
-  CODE_REPO: captainsero/play-station-saas
+  CODE_REPO: mujtahidtech/play-station-saas
   QUIET_TAIL: ${{ inputs.show_log_tail }}
 
 jobs:
