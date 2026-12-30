@@ -135,6 +135,29 @@ jobs:
           Write-Host "Installer: $($found[0].Name)"
           Write-Host "SHA-256: $hash"
 
+      - name: Write update.json
+        working-directory: ${{ github.workspace }}
+        run: |
+          # Installed apps read this file. Same rules as UpdateManifest in the app.
+          $file = Get-Item -LiteralPath $env:INSTALLER
+          if ($file.Name -notmatch '^[A-Za-z0-9._-]{1,100}\.exe$') {
+            throw "Installer name is not allowed in update.json: $($file.Name)"
+          }
+          if ($env:INSTALLER_SHA256 -notmatch '^[0-9A-Fa-f]{64}$') {
+            throw 'The installer hash is not valid'
+          }
+          $manifest = [ordered]@{
+            version   = $env:APP_VERSION
+            installer = $file.Name
+            sha256    = $env:INSTALLER_SHA256.ToLowerInvariant()
+          }
+          $path = Join-Path $env:RUNNER_TEMP 'update.json'
+          $json = $manifest | ConvertTo-Json -Compress
+          # UTF-8 without a BOM: the app cannot read a file that starts with one.
+          [System.IO.File]::WriteAllText($path, $json, (New-Object System.Text.UTF8Encoding($false)))
+          "UPDATE_JSON=$path" >> $env:GITHUB_ENV
+          Write-Host $json
+
       - name: Save as a draft release
         working-directory: ${{ github.workspace }}
         env:
@@ -149,7 +172,94 @@ jobs:
             gh api -X DELETE "repos/$env:REPO/releases/$($r.id)" | Out-Null
           }
           $notes = "Built from code commit $($env:SHA.Substring(0, 7)).`nSHA-256: $env:INSTALLER_SHA256"
-          $releaseArgs = @('release', 'create', $env:TAG, $env:INSTALLER, '--repo', $env:REPO,
+          $releaseArgs = @('release', 'create', $env:TAG, $env:INSTALLER, $env:UPDATE_JSON, '--repo', $env:REPO,
             '--draft', '--title', "Ghorfa $env:APP_VERSION", '--notes', $notes)
           if ($env:IS_TEST -eq 'True') { $releaseArgs += '--prerelease' }
           gh @releaseArgs
+
+          # Both files must be uploaded in full before anything is published.
+          $draft = gh api "repos/$env:REPO/releases?per_page=100" | ConvertFrom-Json |
+            Where-Object { $_.draft -and $_.tag_name -eq $env:TAG } | Select-Object -First 1
+          if (-not $draft) { throw 'The draft release was not found' }
+          $expected = @{
+            (Split-Path $env:INSTALLER -Leaf) = (Get-Item -LiteralPath $env:INSTALLER).Length
+            'update.json'                     = (Get-Item -LiteralPath $env:UPDATE_JSON).Length
+          }
+          foreach ($name in $expected.Keys) {
+            $asset = $draft.assets | Where-Object { $_.name -eq $name }
+            if (-not $asset -or $asset.state -ne 'uploaded' -or $asset.size -ne $expected[$name]) {
+              throw "Draft asset is missing or has the wrong size: $name"
+            }
+          }
+          "RELEASE_ID=$($draft.id)" >> $env:GITHUB_ENV
+          Write-Host "Draft saved with both files: $env:TAG"
+
+      - name: Publish the release
+        if: env.IS_TEST == 'False'
+        working-directory: ${{ github.workspace }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          # Never replace a published release, and never publish an older version
+          # than one already published (apps only move forward).
+          $all = gh api "repos/$env:REPO/releases?per_page=100" | ConvertFrom-Json
+          $published = @($all | Where-Object { -not $_.draft -and $_.tag_name -match '^v\d+\.\d+\.\d+$' })
+          if ($published | Where-Object { $_.tag_name -eq $env:TAG }) {
+            throw "$env:TAG is already published. Use a new version."
+          }
+          $highest = $published | ForEach-Object { [version]$_.tag_name.Substring(1) } |
+            Sort-Object -Descending | Select-Object -First 1
+          if ($highest -and ([version]$env:APP_VERSION) -le $highest) {
+            throw "Version $env:APP_VERSION is not higher than the published version $highest"
+          }
+          gh api -X PATCH "repos/$env:REPO/releases/$env:RELEASE_ID" -F draft=false -f make_latest=true | Out-Null
+          Write-Host "Published $env:TAG"
+
+      - name: Check the public release
+        if: env.IS_TEST == 'False'
+        working-directory: ${{ github.workspace }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          # Read the same two addresses the app reads. If they are wrong, hide
+          # the release again so no app sees it.
+          $name = Split-Path $env:INSTALLER -Leaf
+          $size = (Get-Item -LiteralPath $env:INSTALLER).Length
+          $local = Get-Content -LiteralPath $env:UPDATE_JSON -Raw | ConvertFrom-Json
+          $base = "https://github.com/$env:REPO/releases"
+          $ok = $false
+          $reason = ''
+          for ($i = 1; $i -le 8 -and -not $ok; $i++) {
+            try {
+              $r = Invoke-WebRequest -Uri "$base/latest/download/update.json" -UseBasicParsing
+              $text = if ($r.Content -is [byte[]]) { [System.Text.Encoding]::UTF8.GetString($r.Content) } else { [string]$r.Content }
+              $live = $text | ConvertFrom-Json
+              if ($live.version -ne $local.version -or $live.installer -ne $local.installer -or $live.sha256 -ne $local.sha256) {
+                throw 'update.json on GitHub is not the one that was built'
+              }
+              $h = Invoke-WebRequest -Uri "$base/download/$env:TAG/$name" -Method Head -UseBasicParsing
+              if ([int64]($h.Headers['Content-Length'] | Select-Object -First 1) -ne $size) {
+                throw 'The installer size on GitHub is different'
+              }
+              $ok = $true
+            } catch {
+              $reason = $_.Exception.Message
+              Write-Host "Attempt ${i}: $reason"
+              Start-Sleep -Seconds 10
+            }
+          }
+          if (-not $ok) {
+            try {
+              gh api -X PATCH "repos/$env:REPO/releases/$env:RELEASE_ID" -F draft=true | Out-Null
+              Write-Host 'The release was set back to a draft.'
+            } catch {
+              Write-Host 'COULD NOT hide the release. Set it to draft by hand on the Releases page.'
+            }
+            throw "The public release did not check out: $reason"
+          }
+          Write-Host "Public release is good: $env:TAG"
