@@ -29,6 +29,8 @@ concurrency:
 env:
   FLUTTER_VERSION: '3.50.3'
   CODE_REPO: mujtahidtech/play-station-saas
+  # The backend that is told about a published release (production).
+  RELEASE_API_URL: https://playstation-api.mujtahid.tech
   QUIET_TAIL: ${{ inputs.show_log_tail }}
 
 jobs:
@@ -263,3 +265,51 @@ jobs:
             throw "The public release did not check out: $reason"
           }
           Write-Host "Public release is good: $env:TAG"
+
+      - name: Tell the backend
+        if: env.IS_TEST == 'False'
+        working-directory: ${{ github.workspace }}
+        env:
+          RELEASE_TOKEN: ${{ secrets.GHORFA_RELEASE_TOKEN }}
+        run: |
+          # The release is already public and checked. This step only tells the
+          # server which version is the latest, so open apps show the notice
+          # at once. It never fails the run: if it cannot finish, set the
+          # latest Windows version by hand in the admin dashboard.
+          # The minimum version is never sent: only a person raises it.
+          if (-not $env:RELEASE_TOKEN) {
+            Write-Host '::warning title=Backend not told::GHORFA_RELEASE_TOKEN is not set. Set the latest Windows version by hand in the admin dashboard.'
+            exit 0
+          }
+          if ($env:RELEASE_API_URL -notmatch '^https://[A-Za-z0-9.-]+$') {
+            Write-Host '::warning title=Backend not told::RELEASE_API_URL must be an https address, so the token was not sent.'
+            exit 0
+          }
+          $uri = "$env:RELEASE_API_URL/web/v1/releases"
+          $headers = @{ Authorization = "Bearer $env:RELEASE_TOKEN" }
+          $body = @{ platform = 'windows'; version = $env:APP_VERSION } | ConvertTo-Json -Compress
+          $done = $false
+          $refused = $false
+          $reason = ''
+          for ($i = 1; $i -le 5 -and -not $done -and -not $refused; $i++) {
+            try {
+              $r = Invoke-RestMethod -Method Post -Uri $uri -Headers $headers -ContentType 'application/json' -Body $body -TimeoutSec 30 -SkipHttpErrorCheck -StatusCodeVariable code
+              if ($code -eq 200) {
+                Write-Host "Backend told: latest Windows version is $($r.latest_version) (changed: $($r.changed))"
+                $done = $true
+              } else {
+                $reason = "HTTP $code $($r | ConvertTo-Json -Compress -Depth 3)"
+                # A refusal (400, 401, ...) will not change on its own: do not try again.
+                $refused = ($code -lt 500 -and $code -ne 429)
+              }
+            } catch {
+              $reason = $_.Exception.Message
+            }
+            if (-not $done -and -not $refused -and $i -lt 5) {
+              Write-Host "Attempt ${i}: $reason"
+              Start-Sleep -Seconds 10
+            }
+          }
+          if (-not $done) {
+            Write-Host "::warning title=Backend not told::$reason. Set the latest Windows version by hand in the admin dashboard."
+          }
