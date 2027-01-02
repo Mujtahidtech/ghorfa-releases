@@ -173,19 +173,24 @@ jobs:
           foreach ($r in $old | Where-Object { $_.draft -and $_.tag_name -eq $env:TAG }) {
             gh api -X DELETE "repos/$env:REPO/releases/$($r.id)" | Out-Null
           }
+          # A copy with a name that never changes, for the download button on the
+          # landing page: releases/latest/download/Ghorfa-Setup.exe
+          $stable = Join-Path $env:RUNNER_TEMP 'Ghorfa-Setup.exe'
+          Copy-Item -LiteralPath $env:INSTALLER -Destination $stable
           $notes = "Built from code commit $($env:SHA.Substring(0, 7)).`nSHA-256: $env:INSTALLER_SHA256"
-          $releaseArgs = @('release', 'create', $env:TAG, $env:INSTALLER, $env:UPDATE_JSON, '--repo', $env:REPO,
+          $releaseArgs = @('release', 'create', $env:TAG, $env:INSTALLER, $env:UPDATE_JSON, $stable, '--repo', $env:REPO,
             '--draft', '--title', "Ghorfa $env:APP_VERSION", '--notes', $notes)
           if ($env:IS_TEST -eq 'True') { $releaseArgs += '--prerelease' }
           gh @releaseArgs
 
-          # Both files must be uploaded in full before anything is published.
+          # All three files must be uploaded in full before anything is published.
           $draft = gh api "repos/$env:REPO/releases?per_page=100" | ConvertFrom-Json |
             Where-Object { $_.draft -and $_.tag_name -eq $env:TAG } | Select-Object -First 1
           if (-not $draft) { throw 'The draft release was not found' }
           $expected = @{
             (Split-Path $env:INSTALLER -Leaf) = (Get-Item -LiteralPath $env:INSTALLER).Length
             'update.json'                     = (Get-Item -LiteralPath $env:UPDATE_JSON).Length
+            'Ghorfa-Setup.exe'                = (Get-Item -LiteralPath $stable).Length
           }
           foreach ($name in $expected.Keys) {
             $asset = $draft.assets | Where-Object { $_.name -eq $name }
@@ -194,7 +199,7 @@ jobs:
             }
           }
           "RELEASE_ID=$($draft.id)" >> $env:GITHUB_ENV
-          Write-Host "Draft saved with both files: $env:TAG"
+          Write-Host "Draft saved with all three files: $env:TAG"
 
       - name: Publish the release
         if: env.IS_TEST == 'False'
@@ -228,7 +233,7 @@ jobs:
           REPO: ${{ github.repository }}
           TAG: ${{ inputs.tag }}
         run: |
-          # Read the same two addresses the app reads. If they are wrong, hide
+          # Read the same addresses the app reads, and the landing page link. If they are wrong, hide
           # the release again so no app sees it.
           $name = Split-Path $env:INSTALLER -Leaf
           $size = (Get-Item -LiteralPath $env:INSTALLER).Length
@@ -247,6 +252,10 @@ jobs:
               $h = Invoke-WebRequest -Uri "$base/download/$env:TAG/$name" -Method Head -UseBasicParsing
               if ([int64]($h.Headers['Content-Length'] | Select-Object -First 1) -ne $size) {
                 throw 'The installer size on GitHub is different'
+              }
+              $s = Invoke-WebRequest -Uri "$base/latest/download/Ghorfa-Setup.exe" -Method Head -UseBasicParsing
+              if ([int64]($s.Headers['Content-Length'] | Select-Object -First 1) -ne $size) {
+                throw 'The fixed-name installer on GitHub is different'
               }
               $ok = $true
             } catch {
